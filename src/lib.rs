@@ -9,7 +9,7 @@
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
-use talaan_core::{Directory, DirectoryEvent, Observer};
+use talaan_core::{Directory, DirectoryEvent, FailureReporter, Observer};
 
 #[derive(Clone)]
 pub enum Auth {
@@ -26,6 +26,9 @@ pub struct Config {
     pub poll_interval: Duration,
     /// Events per request.
     pub batch: usize,
+    /// Long-poll: the primary holds each request up to this long waiting for a new event
+    /// (0 = plain polling every `poll_interval`).
+    pub long_poll: Duration,
 }
 
 #[derive(Debug)]
@@ -46,11 +49,14 @@ async fn fetch(
     cfg: &Config,
     after: u64,
     limit: usize,
+    wait: Duration,
 ) -> Result<Page, Error> {
     let url = format!("{}/api/v1/backup", cfg.primary_url.trim_end_matches('/'));
-    let req = client
-        .get(&url)
-        .query(&[("after", after), ("limit", limit as u64)]);
+    let req = client.get(&url).query(&[
+        ("after", after),
+        ("limit", limit as u64),
+        ("wait", wait.as_secs()),
+    ]);
     let req = match &cfg.auth {
         Auth::Token(t) => req.bearer_auth(t),
         Auth::Login(u, p) => req.basic_auth(u, Some(p)),
@@ -98,7 +104,7 @@ pub async fn check_consistency(
     let local = blocking(move || d.store().events_after(head - 1, 1))
         .await
         .map_err(|e| Error::Transient(e.0))?;
-    let remote = fetch(client, cfg, head - 1, 1).await?;
+    let remote = fetch(client, cfg, head - 1, 1, Duration::ZERO).await?;
     let same = match (local.first(), remote.events.first()) {
         (Some(l), Some(r)) => {
             serde_json::to_value(l).ok() == serde_json::to_value(r).ok().map(|v: Value| v)
@@ -125,7 +131,7 @@ pub async fn sync_once(
     let after = blocking(move || d.store().head())
         .await
         .map_err(|e| Error::Transient(e.0))?;
-    let page = fetch(client, cfg, after, cfg.batch).await?;
+    let page = fetch(client, cfg, after, cfg.batch, cfg.long_poll).await?;
     let n = page.events.len();
     let d = dir.clone();
     blocking(move || {
@@ -142,7 +148,7 @@ pub async fn sync_once(
 /// Follow the primary until a divergence is found. Must run inside a Tokio runtime.
 pub async fn run(dir: Arc<Directory>, cfg: Config, obs: Arc<dyn Observer>) {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(cfg.long_poll + Duration::from_secs(30))
         .build()
         .expect("reqwest client");
     let mut backoff = cfg.poll_interval;
@@ -161,8 +167,9 @@ pub async fn run(dir: Arc<Directory>, cfg: Config, obs: Arc<dyn Observer>) {
                 let d = dir.clone();
                 let head = blocking(move || d.store().head()).await.unwrap_or(0);
                 obs.replication(head, primary_head.map(|p| p.saturating_sub(head)), true);
-                if n == cfg.batch {
-                    continue; // more waiting: no pause
+                // A full page means more is waiting; with long-poll the primary already waited.
+                if n == cfg.batch || !cfg.long_poll.is_zero() {
+                    continue;
                 }
                 tokio::time::sleep(cfg.poll_interval).await;
             }
@@ -180,5 +187,76 @@ pub async fn run(dir: Arc<Directory>, cfg: Config, obs: Arc<dyn Observer>) {
                 return;
             }
         }
+    }
+}
+
+/// Sends failed logins to the primary (`POST /api/v1/bind-failures`), so lockouts apply across
+/// the cluster. One place that knows "the primary"; a Raft cluster can point it at its leader.
+pub struct PrimaryReporter {
+    client: reqwest::Client,
+    /// The primary's HTTP base URL now; a Raft cluster supplies its current leader.
+    base_url: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    auth: Auth,
+    runtime: tokio::runtime::Handle,
+}
+
+impl PrimaryReporter {
+    /// Must be called inside a Tokio runtime.
+    pub fn new(cfg: &Config) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("reqwest client"),
+            base_url: {
+                let u = cfg.primary_url.clone();
+                Arc::new(move || Some(u.clone()))
+            },
+            auth: cfg.auth.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
+
+impl PrimaryReporter {
+    /// Follow a moving primary (e.g. a Raft leader): `base_url` returns its HTTP base URL, or
+    /// `None` when there is none right now (the report is then dropped; the local count stays).
+    pub fn following(base_url: Arc<dyn Fn() -> Option<String> + Send + Sync>, auth: Auth) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("reqwest client"),
+            base_url,
+            auth,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
+
+impl FailureReporter for PrimaryReporter {
+    fn report_bind_failure(&self, dn: &str, ip: Option<std::net::IpAddr>) {
+        let body = serde_json::json!({ "dn": dn, "ip": ip.map(|i| i.to_string()) });
+        let Some(base) = (self.base_url)() else {
+            return;
+        };
+        let url = format!("{}/api/v1/bind-failures", base.trim_end_matches('/'));
+        let req = self.client.post(url).json(&body);
+        let req = match &self.auth {
+            Auth::Token(t) => req.bearer_auth(t),
+            Auth::Login(u, p) => req.basic_auth(u, Some(p)),
+        };
+        // Fire and forget: a login must not wait for the primary.
+        self.runtime.spawn(async move {
+            match req.send().await {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => {
+                    tracing::warn!(status = %r.status(), "primary refused a failed-login report")
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not report a failed login to the primary")
+                }
+            }
+        });
     }
 }
