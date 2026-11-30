@@ -10,7 +10,7 @@ so account lockouts apply on every server.
 
 ```toml
 [dependencies]
-talaan-replica = "0.3.0"
+talaan-replica = "0.4"
 ```
 
 See [Replication](https://talaan-dev.github.io/docs/guides/replication.html) in the docs.
