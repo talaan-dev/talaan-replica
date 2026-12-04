@@ -2,7 +2,8 @@
 //!
 //! The replica polls the primary's `GET /api/v1/backup?after=<local head>` and applies each
 //! event in order with `Directory::replicate`, so its log stays a byte-for-byte prefix of the
-//! primary's. Reads (searches, binds) are served locally; writes are refused with a referral
+//! primary's (minus what a compacted primary no longer has: the replica then records the
+//! primary's boundary and refuses time travel below it, as the primary does). Reads (searches, binds) are served locally; writes are refused with a referral
 //! to the primary. Before applying anything it checks that its newest local event equals the
 //! primary's event at the same position, and stops if the logs have diverged.
 
@@ -35,13 +36,17 @@ pub struct Config {
 pub enum Error {
     /// Network or HTTP failure; retried.
     Transient(String),
-    /// The local log is not a prefix of the primary's; the replica stops.
+    /// The replica can't follow safely and stops: its log is not a prefix of the primary's, or
+    /// its store can't record the primary's compaction boundary.
     Diverged(String),
 }
 
 struct Page {
     events: Vec<DirectoryEvent>,
     primary_head: Option<u64>,
+    /// Where the primary's history starts (`x-talaan-compacted-before`; 0 = never compacted,
+    /// or a primary too old to say).
+    compacted_before: u64,
 }
 
 async fn fetch(
@@ -68,11 +73,14 @@ async fn fetch(
     if !resp.status().is_success() {
         return Err(Error::Transient(format!("{url}: HTTP {}", resp.status())));
     }
-    let primary_head = resp
-        .headers()
-        .get("x-talaan-head")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
+    let header = |name: &str| -> Option<u64> {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+    };
+    let primary_head = header("x-talaan-head");
+    let compacted_before = header("x-talaan-compacted-before").unwrap_or(0);
     let events = resp
         .json()
         .await
@@ -80,6 +88,7 @@ async fn fetch(
     Ok(Page {
         events,
         primary_head,
+        compacted_before,
     })
 }
 
@@ -111,7 +120,20 @@ pub async fn check_consistency(
         }
         _ => false,
     };
-    if same {
+    // The primary compacted past our head and dropped that event: nothing to compare it with.
+    // Catching up is still safe (compaction keeps every entry's last word), and the boundary
+    // is recorded below, so this replica refuses the history it no longer matches.
+    let compacted_away =
+        head < remote.compacted_before && remote.events.first().is_some_and(|r| r.seq > head);
+    if compacted_away {
+        tracing::warn!(
+            head,
+            primary_compacted_before = remote.compacted_before,
+            "the primary compacted past this replica's head; catching up without comparing it"
+        );
+        raise_boundary(dir, remote.compacted_before).await?;
+    }
+    if same || compacted_away {
         Ok(())
     } else {
         Err(Error::Diverged(format!(
@@ -119,6 +141,24 @@ pub async fn check_consistency(
             cfg.primary_url
         )))
     }
+}
+
+/// Record the primary's compaction boundary in the local store, so time travel below it is
+/// refused here too (the history behind it is incomplete on a replica as on the primary).
+async fn raise_boundary(dir: &Arc<Directory>, before: u64) -> Result<(), Error> {
+    if before == 0 {
+        return Ok(());
+    }
+    let d = dir.clone();
+    blocking(move || d.store().raise_compacted_before(before))
+        .await
+        .map_err(|e| {
+            // Not transient: answering below the boundary would be wrong, so stop instead.
+            Error::Diverged(format!(
+                "the primary compacted its history before seq {before}, and this replica's store can't record that: {}",
+                e.0
+            ))
+        })
 }
 
 /// Apply one page from the primary. Returns (events applied, primary head if known).
@@ -132,6 +172,8 @@ pub async fn sync_once(
         .await
         .map_err(|e| Error::Transient(e.0))?;
     let page = fetch(client, cfg, after, cfg.batch, cfg.long_poll).await?;
+    // Before applying: from now on nothing below the boundary is answered, even mid-page.
+    raise_boundary(dir, page.compacted_before).await?;
     let n = page.events.len();
     let d = dir.clone();
     blocking(move || {
@@ -183,7 +225,7 @@ pub async fn run(dir: Arc<Directory>, cfg: Config, obs: Arc<dyn Observer>) {
             }
             Err(Error::Diverged(e)) => {
                 obs.replication(0, None, false);
-                tracing::error!(error = %e, "replica stopped: its log diverged from the primary");
+                tracing::error!(error = %e, "replica stopped");
                 return;
             }
         }

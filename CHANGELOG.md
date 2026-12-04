@@ -8,6 +8,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - crates.io metadata: homepage and categories.
+- talaan-core 0.4.18 (was 0.4.0).
+
+### Fixed
+- **A replica of a compacted primary answered time travel that the primary refuses.** It set its own start of
+  history from the gaps it saw, which can be lower than where the primary cut, and its answers there could omit or
+  misstate entries. It now records the primary's boundary (`x-talaan-compacted-before`, from Talaan 0.6.3) in its
+  store before applying each page, and refuses below it as the primary does. A primary without that header changes
+  nothing. The store must record the boundary (talaan-store-redb 0.4.2 does); one that can't stops the replica and
+  says why, rather than answer below it.
+- **A replica restarted behind a compacted primary stopped with "diverged".** Its startup check compared its newest
+  event with the primary's, which compaction may have removed. When the primary's boundary is above the replica's
+  newest event and that event is gone, the replica now catches up; a different event at the same position still
+  stops it.
 
 ## [0.4.0] - 2026-11-30
 
