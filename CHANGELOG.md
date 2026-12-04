@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
 ### Changed
 - crates.io metadata: homepage and categories.
 - talaan-core 0.4.18 (was 0.4.0).
