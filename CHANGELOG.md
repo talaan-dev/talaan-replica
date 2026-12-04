@@ -19,8 +19,9 @@ All notable changes to this project are documented here. The format follows
   says why, rather than answer below it.
 - **A replica restarted behind a compacted primary stopped with "diverged".** Its startup check compared its newest
   event with the primary's, which compaction may have removed. When the primary's boundary is above the replica's
-  newest event and that event is gone, the replica now catches up; a different event at the same position still
-  stops it.
+  newest event and that event is gone, the replica now compares the newest of its last 32 events that the primary
+  still has, and catches up if it matches; a different event still stops it. If the primary kept none of them, it
+  catches up without the check and logs a warning saying so.
 
 ## [0.4.0] - 2026-11-30
 

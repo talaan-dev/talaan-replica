@@ -115,25 +115,31 @@ pub async fn check_consistency(
         .map_err(|e| Error::Transient(e.0))?;
     let remote = fetch(client, cfg, head - 1, 1, Duration::ZERO).await?;
     let same = match (local.first(), remote.events.first()) {
-        (Some(l), Some(r)) => {
-            serde_json::to_value(l).ok() == serde_json::to_value(r).ok().map(|v: Value| v)
-        }
+        (Some(l), Some(r)) => equal(l, r),
         _ => false,
     };
-    // The primary compacted past our head and dropped that event: nothing to compare it with.
-    // Catching up is still safe (compaction keeps every entry's last word), and the boundary
-    // is recorded below, so this replica refuses the history it no longer matches.
+    // The primary compacted past our head and dropped that event. Compare the newest of our
+    // recent events that it still has instead (compaction keeps each entry's last word).
     let compacted_away =
         head < remote.compacted_before && remote.events.first().is_some_and(|r| r.seq > head);
-    if compacted_away {
-        tracing::warn!(
-            head,
-            primary_compacted_before = remote.compacted_before,
-            "the primary compacted past this replica's head; catching up without comparing it"
-        );
+    let same = same
+        || (compacted_away
+            && match newest_kept_matches(dir, client, cfg, head).await? {
+                Some(m) => m,
+                None => {
+                    tracing::warn!(
+                        head,
+                        primary_compacted_before = remote.compacted_before,
+                        "the primary compacted away this replica's last {RECHECK} events; \
+                         catching up without comparing them"
+                    );
+                    true
+                }
+            });
+    if same && compacted_away {
         raise_boundary(dir, remote.compacted_before).await?;
     }
-    if same || compacted_away {
+    if same {
         Ok(())
     } else {
         Err(Error::Diverged(format!(
@@ -141,6 +147,40 @@ pub async fn check_consistency(
             cfg.primary_url
         )))
     }
+}
+
+fn equal(l: &DirectoryEvent, r: &DirectoryEvent) -> bool {
+    serde_json::to_value(l).ok() == serde_json::to_value(r).ok().map(|v: Value| v)
+}
+
+/// How many of a replica's newest events [`newest_kept_matches`] tries.
+const RECHECK: u64 = 32;
+
+/// Behind a compacted primary: walk back through this replica's newest events and compare the
+/// first one the primary still has. `Some(true)`: it matches; `Some(false)`: it differs (the
+/// logs diverged); `None`: none of them is left on the primary, so nothing can be compared.
+async fn newest_kept_matches(
+    dir: &Arc<Directory>,
+    client: &reqwest::Client,
+    cfg: &Config,
+    head: u64,
+) -> Result<Option<bool>, Error> {
+    let d = dir.clone();
+    let mut recent = blocking(move || {
+        d.store()
+            .events_after(head.saturating_sub(RECHECK), RECHECK as usize)
+    })
+    .await
+    .map_err(|e| Error::Transient(e.0))?;
+    recent.reverse();
+    for l in recent {
+        let page = fetch(client, cfg, l.seq - 1, 1, Duration::ZERO).await?;
+        match page.events.first() {
+            Some(r) if r.seq == l.seq => return Ok(Some(equal(&l, r))),
+            _ => continue, // compacted away on the primary too: try an older one
+        }
+    }
+    Ok(None)
 }
 
 /// Record the primary's compaction boundary in the local store, so time travel below it is

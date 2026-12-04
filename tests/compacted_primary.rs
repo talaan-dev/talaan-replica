@@ -243,3 +243,46 @@ async fn a_primary_without_the_header_changes_nothing() {
     assert_eq!(store.compacted_before().unwrap(), 0);
     assert_eq!(store.head().unwrap(), p.store.head().unwrap());
 }
+
+/// A replica whose log really differs from a compacted primary's is still stopped when the
+/// primary compacted past its head: the newest of its events the primary kept is compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diverged_replica_behind_the_boundary_is_still_stopped() {
+    use talaan_core::EntryStore;
+    // The replica first follows another primary (q), so its log is not a prefix of p's.
+    let q = primary();
+    add(&q, "q", "q1");
+    let q_url = serve(q.store.clone(), Arc::new(AtomicBool::new(false))).await;
+    let (dir, store, _t) = empty_replica();
+    catch_up(&dir, &config(q_url, 1000), &q.store).await;
+    let head = store.head().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(20)).await; // p's events get other times
+    let p = primary();
+    add(&p, "a", "a1"); // at the replica's head: compacted away below
+    set_mail(&p, "a", "a2");
+    add(&p, "b", "b1");
+    let cut = p.store.head().unwrap();
+    set_mail(&p, "b", "b2");
+    p.store.compact(cut).unwrap();
+    assert!(head < cut);
+    assert!(
+        p.store.events_after(head - 1, 1).unwrap()[0].seq > head,
+        "the test needs the replica's head event compacted away on p"
+    );
+
+    let p_url = serve(p.store.clone(), Arc::new(AtomicBool::new(false))).await;
+    let e = check_consistency(&dir, &reqwest::Client::new(), &config(p_url, 1000))
+        .await
+        .err()
+        .map(|e| format!("{e:?}"));
+    assert!(
+        e.as_deref().is_some_and(|e| e.contains("Diverged")),
+        "a different log must still stop the replica, got {e:?}"
+    );
+    assert_eq!(
+        store.compacted_before().unwrap(),
+        0,
+        "and nothing was recorded"
+    );
+}
