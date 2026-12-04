@@ -1,7 +1,7 @@
 [package]
 name = "talaan-replica"
 description = "Read replicas for Talaan: follow a primary's change log over HTTP"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
