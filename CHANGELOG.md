@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Requires talaan-store-redb 0.4.4 and talaan-core 0.4.23 (index keys follow the matching rules).
+
 ## [0.4.1] - 2026-12-04
 
 ### Changed
